@@ -92,33 +92,6 @@ public class OriginalDocumentIdService {
         verifyRegisteredFile(file);
     }
 
-    /**
-     * Ensures the original file's ID and returns the canonical value for its export.
-     */
-    public String ensureOriginalFileDocumentId(FileEntity file) throws IOException {
-        var original = resolve(originalRootDirectory, file.getFilePath(), file.getFilename());
-        if (!Files.isRegularFile(original.toPath())) {
-            log.warn("Original file is unavailable while verifying document ID for file {}: {}", file.getId(), original);
-            return file.getOriginalDocumentId();
-        }
-        var metadata = ensureDocumentId(original, file.getOriginalDocumentId());
-        updateOriginalRecord(file, original, metadata);
-        return metadata.documentId();
-    }
-
-    /**
-     * Rechecks every registered file, allowing one unsupported or unavailable file to fail without stopping the run.
-     */
-    public void verifyAllRegisteredFiles() {
-        for (var fileId : fileRepository.findAllIds()) {
-            try {
-                verifyRegisteredFile(fileId);
-            } catch (Exception e) {
-                log.warn("Failed to verify original document ID for file {}", fileId, e);
-            }
-        }
-    }
-
     private void verifyRegisteredFile(FileEntity file) throws IOException {
         var documentId = ensureOriginalFileDocumentId(file);
         if (isBlank(documentId)) {
@@ -153,6 +126,33 @@ public class OriginalDocumentIdService {
         export.setSha256sum(sha256sum);
         export.setFilesize(filesize);
         export.setOriginalDocumentId(exportMetadata.documentId());
+    }
+
+    /**
+     * Ensures the original file's ID and returns the canonical value for its export.
+     */
+    public String ensureOriginalFileDocumentId(FileEntity file) throws IOException {
+        var original = resolve(originalRootDirectory, file.getFilePath(), file.getFilename());
+        if (!Files.isRegularFile(original.toPath())) {
+            log.warn("Original file is unavailable while verifying document ID for file {}: {}", file.getId(), original);
+            return file.getOriginalDocumentId();
+        }
+        var metadata = ensureDocumentId(original, file.getOriginalDocumentId());
+        updateOriginalRecord(file, original, metadata);
+        return metadata.documentId();
+    }
+
+    /**
+     * Rechecks every registered file, allowing one unsupported or unavailable file to fail without stopping the run.
+     */
+    public void verifyAllRegisteredFiles() {
+        for (var fileId : fileRepository.findAllIds()) {
+            try {
+                verifyRegisteredFile(fileId);
+            } catch (Exception e) {
+                log.warn("Failed to verify original document ID for file {}", fileId, e);
+            }
+        }
     }
 
     private void updateOriginalRecord(FileEntity file, File original, DocumentIdMetadata metadata) throws IOException {

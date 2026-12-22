@@ -19,6 +19,7 @@ import fi.poltsi.vempain.file.entity.ExportFileEntity;
 import fi.poltsi.vempain.file.entity.FileProcessingQueueEntity;
 import fi.poltsi.vempain.file.entity.VideoFileEntity;
 import fi.poltsi.vempain.file.repository.ExportFileRepository;
+import fi.poltsi.vempain.file.tools.TestExifTool;
 
 import static fi.poltsi.vempain.file.tools.FileTool.computeSha256;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -39,6 +40,8 @@ class VideoFileQueueProcessorITC {
         Files.createDirectories(sourceDirectory);
         var source = sourceDirectory.resolve("sample.mp4");
         createSampleVideo(source);
+        TestExifTool.service()
+            .writeValue(source.toFile(), "XMP-xmpMM", "OriginalDocumentID", "sample");
 
         var properties = new VideoExportProperties();
         ReflectionTestUtils.setField(properties, "width", 32);
@@ -48,7 +51,7 @@ class VideoFileQueueProcessorITC {
         ReflectionTestUtils.setField(properties, "container", "mp4");
         ReflectionTestUtils.setField(properties, "quality", 23);
         var exports = mock(ExportFileRepository.class);
-        var processor = new VideoFileQueueProcessor(exports, properties);
+        var processor = new VideoFileQueueProcessor(exports, properties, TestExifTool.service(), null);
         ReflectionTestUtils.setField(processor, "originalRootDirectory", originalRoot.toString());
         ReflectionTestUtils.setField(processor, "exportRootDirectory", exportRoot.toString());
 
@@ -69,6 +72,9 @@ class VideoFileQueueProcessorITC {
         var encoded = exportRoot.resolve("videos/sample.mp4");
         assertThat(encoded).exists();
         assertThat(computeSha256(encoded.toFile())).isNotBlank();
+        var exportMetadata = fi.poltsi.vempain.common.metadata.MetadataJson.metadataToJsonObject(TestExifTool.service()
+            .readMetadataJson(encoded.toFile()));
+        assertThat(fi.poltsi.vempain.common.metadata.MetadataJson.extractOriginalDocumentId(exportMetadata)).isEqualTo("sample");
         try (var grabber = new FFmpegFrameGrabber(encoded.toFile())) {
             grabber.start();
             assertThat(grabber.getImageWidth()).isEqualTo(32);
@@ -76,7 +82,12 @@ class VideoFileQueueProcessorITC {
             assertThat(grabber.grab()).isNotNull();
             grabber.stop();
         }
-        verify(exports).save(any());
+        var savedExport = org.mockito.ArgumentCaptor.forClass(ExportFileEntity.class);
+        verify(exports).save(savedExport.capture());
+        assertThat(savedExport.getValue()
+            .getSha256sum()).isEqualTo(computeSha256(encoded.toFile()));
+        assertThat(savedExport.getValue()
+            .getFilesize()).isEqualTo(Files.size(encoded));
     }
 
     private void createSampleVideo(Path target) throws Exception {
@@ -149,10 +160,13 @@ class VideoFileQueueProcessorITC {
         var originalRoot = tempDirectory.resolve("original");
         var exportRoot = tempDirectory.resolve("export");
         Files.createDirectories(originalRoot);
-        createSampleVideo(originalRoot.resolve("talk.mp4"));
+        var source = originalRoot.resolve("talk.mp4");
+        createSampleVideo(source);
+        TestExifTool.service()
+            .writeValue(source.toFile(), "XMP-xmpMM", "OriginalDocumentID", "xmp.did:sample");
         var exports = mock(ExportFileRepository.class);
 
-        var processor = new VideoFileQueueProcessor(exports, properties("matroska", "mpeg4", "aac"));
+        var processor = new VideoFileQueueProcessor(exports, properties("matroska", "mpeg4", "aac"), TestExifTool.service(), null);
         ReflectionTestUtils.setField(processor, "originalRootDirectory", originalRoot.toString());
         ReflectionTestUtils.setField(processor, "exportRootDirectory", exportRoot.toString());
         processor.process(queueItem("/", "talk.mp4"));
@@ -165,7 +179,7 @@ class VideoFileQueueProcessorITC {
         assertThat(saved.getValue()
             .getFilePath()).isEqualTo("/");
 
-        var unknown = new VideoFileQueueProcessor(exports, properties("mp4", "no-such-codec", "aac"));
+        var unknown = new VideoFileQueueProcessor(exports, properties("mp4", "no-such-codec", "aac"), TestExifTool.service(), null);
         ReflectionTestUtils.setField(unknown, "originalRootDirectory", originalRoot.toString());
         ReflectionTestUtils.setField(unknown, "exportRootDirectory", exportRoot.toString());
         assertThatThrownBy(() -> unknown.process(queueItem("/", "talk.mp4"))).isInstanceOf(IllegalArgumentException.class)
@@ -173,7 +187,7 @@ class VideoFileQueueProcessorITC {
         assertThat(exportRoot.resolve("talk.mp4.tmp")).doesNotExist();
 
         // libx264 is either bundled or replaced by mpeg4; both produce a file
-        var h264 = new VideoFileQueueProcessor(exports, properties("mp4", "libx264", "aac"));
+        var h264 = new VideoFileQueueProcessor(exports, properties("mp4", "libx264", "aac"), TestExifTool.service(), null);
         ReflectionTestUtils.setField(h264, "originalRootDirectory", originalRoot.toString());
         ReflectionTestUtils.setField(h264, "exportRootDirectory", exportRoot.toString());
         h264.process(queueItem("/", "talk.mp4"));

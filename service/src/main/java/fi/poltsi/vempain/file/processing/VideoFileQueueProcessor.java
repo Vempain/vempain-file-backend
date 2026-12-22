@@ -1,40 +1,60 @@
 package fi.poltsi.vempain.file.processing;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
+import java.util.UUID;
 
 import org.bytedeco.javacv.FFmpegFrameGrabber;
 import org.bytedeco.javacv.FFmpegFrameRecorder;
 import org.bytedeco.javacv.Frame;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import fi.poltsi.vempain.common.api.FileTypeEnum;
+import fi.poltsi.vempain.common.metadata.ExifToolService;
 import fi.poltsi.vempain.file.configuration.VideoExportProperties;
 import fi.poltsi.vempain.file.entity.ExportFileEntity;
 import fi.poltsi.vempain.file.entity.FileProcessingQueueEntity;
 import fi.poltsi.vempain.file.metrics.ToolMetrics;
 import fi.poltsi.vempain.file.repository.ExportFileRepository;
-import lombok.RequiredArgsConstructor;
+import fi.poltsi.vempain.file.service.OriginalDocumentIdService;
 import lombok.extern.slf4j.Slf4j;
 
+import static fi.poltsi.vempain.common.metadata.MetadataJson.extractOriginalDocumentId;
+import static fi.poltsi.vempain.common.metadata.MetadataJson.metadataToJsonObject;
 import static fi.poltsi.vempain.file.tools.FileTool.computeSha256;
 import static org.bytedeco.ffmpeg.global.avcodec.avcodec_find_encoder_by_name;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class VideoFileQueueProcessor implements FileQueueProcessor {
 
     private final ExportFileRepository exportFileRepository;
     private final VideoExportProperties properties;
+    private final ExifToolService exifToolService;
+    private final OriginalDocumentIdService originalDocumentIdService;
 
     @Value("${vempain.original-root-directory}")
     private String originalRootDirectory;
     @Value("${vempain.export-root-directory}")
     private String exportRootDirectory;
+
+    @Autowired
+    public VideoFileQueueProcessor(ExportFileRepository exportFileRepository, VideoExportProperties properties, ExifToolService exifToolService,
+            OriginalDocumentIdService originalDocumentIdService) {
+        this.exportFileRepository = exportFileRepository;
+        this.properties = properties;
+        this.exifToolService = exifToolService;
+        this.originalDocumentIdService = originalDocumentIdService;
+    }
+
+    public VideoFileQueueProcessor(ExportFileRepository exportFileRepository, VideoExportProperties properties) {
+        this(exportFileRepository, properties, null, null);
+    }
 
     @Override
     public FileTypeEnum supportedType() {
@@ -53,6 +73,31 @@ public class VideoFileQueueProcessor implements FileQueueProcessor {
             return;
         }
 
+        var documentId = queueItem.getFile()
+            .getOriginalDocumentId();
+        if (originalDocumentIdService != null) {
+            documentId = originalDocumentIdService.ensureOriginalFileDocumentId(queueItem.getFile());
+        } else if (exifToolService != null) {
+            documentId = ensureDocumentId(source, documentId);
+        }
+        if (documentId == null
+            || documentId.isBlank()) {
+            if (originalDocumentIdService != null) {
+                throw new IllegalStateException("The video source does not have a writable original document ID: " + source);
+            }
+            documentId = "xmp.did:" + UUID.randomUUID();
+            if (exifToolService == null) {
+                throw new IllegalStateException("ExifTool is required to add an original document ID to generated video files");
+            }
+            documentId = ensureDocumentId(source, documentId);
+        }
+        if (documentId == null
+            || documentId.isBlank()) {
+            throw new IllegalStateException("The video source does not have a writable original document ID: " + source);
+        }
+        queueItem.getFile()
+            .setOriginalDocumentId(documentId);
+
         var output = outputPath(queueItem);
         Files.createDirectories(output.getParent());
         var temporaryOutput = output.resolveSibling(output.getFileName() + ".tmp");
@@ -62,6 +107,14 @@ public class VideoFileQueueProcessor implements FileQueueProcessor {
                 encode(source, temporaryOutput);
                 return null;
             });
+            try {
+                var exportedDocumentId = ensureDocumentId(temporaryOutput, documentId);
+                if (!documentId.equals(exportedDocumentId)) {
+                    throw new IllegalStateException("Failed to write the original document ID to generated video export: " + temporaryOutput);
+                }
+            } catch (IOException e) {
+                log.warn("ExifTool could not write the original document ID to generated video export {}; the repair schedule will retry", temporaryOutput, e);
+            }
             Files.move(temporaryOutput, output, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
             var export = ExportFileEntity.builder()
                 .file(queueItem.getFile())
@@ -80,6 +133,32 @@ public class VideoFileQueueProcessor implements FileQueueProcessor {
         } finally {
             Files.deleteIfExists(temporaryOutput);
         }
+    }
+
+    private String ensureDocumentId(Path file, String documentId) throws Exception {
+        var metadata = exifToolService.readMetadataJson(file.toFile());
+        var jsonObject = metadata == null
+                         || metadata.isBlank() ? null : metadataToJsonObject(metadata);
+        var currentDocumentId = jsonObject == null ? null : extractOriginalDocumentId(jsonObject);
+        if (documentId == null
+            || documentId.isBlank()) {
+            documentId = currentDocumentId;
+        }
+        if (documentId == null
+            || documentId.isBlank()) {
+            documentId = "xmp.did:" + UUID.randomUUID();
+        }
+        if (!documentId.equals(currentDocumentId)) {
+            exifToolService.writeValue(file.toFile(), "XMP-xmpMM", "OriginalDocumentID", documentId);
+            metadata = exifToolService.readMetadataJson(file.toFile());
+            jsonObject = metadata == null
+                         || metadata.isBlank() ? null : metadataToJsonObject(metadata);
+            currentDocumentId = jsonObject == null ? null : extractOriginalDocumentId(jsonObject);
+        }
+        if (!documentId.equals(currentDocumentId)) {
+            throw new IllegalStateException("ExifTool did not persist the original document ID in " + file);
+        }
+        return currentDocumentId;
     }
 
     private void encode(Path source, Path output) throws Exception {

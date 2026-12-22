@@ -648,9 +648,12 @@ class DirectoryProcessorServiceExtendedUTC {
         }
 
         @Test
-        void unchangedExistingFileIsSkippedAndChangedOneIsReplaced() throws Exception {
+        void unchangedExistingFileIsSkippedAndChangedOneIsRefreshedInPlace() throws Exception {
             var file = write("a.jpg");
             var existing = new ImageFileEntity();
+            existing.setFileType(FileTypeEnum.IMAGE);
+            existing.setFilePath("/");
+            existing.setFilename("a.jpg");
             existing.setSha256sum(fi.poltsi.vempain.file.tools.FileTool.computeSha256(file));
             when(fileRepository.findByFilePathAndFilename("/", "a.jpg")).thenReturn(Optional.of(existing));
             try (var ignored = mockTool(metadataJson(null))) {
@@ -659,11 +662,11 @@ class DirectoryProcessorServiceExtendedUTC {
             verify(fileRepository, never()).delete(any(FileEntity.class));
 
             existing.setSha256sum("different");
-            try (var ignored = mockTool(metadataJson(null))) {
+            try (var ignored = mockTool(metadataJson(null, group("File", new JSONObject().put("MIMEType", "image/jpeg"))))) {
                 assertThat(service.processOriginalFile(file, group)).isTrue();
             }
-            verify(fileRepository).delete(existing);
-            verify(fileRepository).save(any(FileEntity.class));
+            verify(fileRepository, never()).delete(any(FileEntity.class));
+            verify(fileRepository).save(existing);
         }
     }
 

@@ -41,6 +41,22 @@ vempain:
     cron: "0 */10 * * * *"
 ```
 
+## Original document ID metadata repair
+
+Scanning writes a generated `xmp.did:<uuid>` value to `XMP-xmpMM:OriginalDocumentID` when a file has no document ID. A registered original's export uses
+the same value. The hourly repair job checks registered originals and exports, writes missing IDs where ExifTool supports the file format, and recomputes
+their stored SHA-256 and size on each pass so interrupted writes can be recovered. Existing IDs are preserved and verified by reading metadata back after each
+write.
+
+```yaml
+vempain:
+  original-document-id:
+    enabled: true
+    cron: "0 15 * * * *"
+```
+
+Some formats are not writable by ExifTool. Those files remain registered with an empty ID when no previous ID is known, and are retried by the next run.
+
 ## Video export queue
 
 Newly imported video files without an entry in `export_files` are recorded in

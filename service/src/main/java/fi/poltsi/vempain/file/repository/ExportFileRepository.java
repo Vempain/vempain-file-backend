@@ -5,8 +5,11 @@ import java.util.Optional;
 
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 
 import fi.poltsi.vempain.file.entity.ExportFileEntity;
 
@@ -18,6 +21,18 @@ public interface ExportFileRepository extends JpaRepository<ExportFileEntity, Lo
     Optional<ExportFileEntity> findByFilePathAndFilename(String path, String filename);
 
     Optional<ExportFileEntity> findByFileId(Long fileId);
+
+    @Modifying
+    @Transactional
+    @Query("""
+            UPDATE ExportFileEntity e
+            SET e.sha256sum = :sha256sum,
+                e.filesize = :filesize,
+                e.originalDocumentId = :originalDocumentId
+            WHERE e.id = :id
+            """)
+    int updateDocumentMetadata(@Param("id") long id, @Param("sha256sum") String sha256sum, @Param("filesize") long filesize,
+            @Param("originalDocumentId") String originalDocumentId);
 
     @Query(value = """
             SELECT e.*

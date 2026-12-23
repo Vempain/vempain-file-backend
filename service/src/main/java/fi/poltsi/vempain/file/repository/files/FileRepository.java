@@ -7,8 +7,11 @@ import java.util.Optional;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 
 import fi.poltsi.vempain.file.entity.FileEntity;
 
@@ -16,6 +19,8 @@ import fi.poltsi.vempain.file.entity.FileEntity;
 public interface FileRepository extends JpaRepository<FileEntity, Long>, JpaSpecificationExecutor<FileEntity> {
 
     Optional<FileEntity> findByFilePathAndFilename(String filePath, String filename);
+
+    List<FileEntity> findByFilePath(String filePath);
 
     /**
      * Files whose ACL link is unusable: either no acl_id has been assigned (0 or negative) or the acl table has no rows for the id. Such files are denied for
@@ -25,6 +30,22 @@ public interface FileRepository extends JpaRepository<FileEntity, Long>, JpaSpec
     List<FileEntity> findFilesWithoutAcl();
 
     FileEntity findByOriginalDocumentId(String originalDocumentId);
+
+    @Query("SELECT f.id FROM FileEntity f ORDER BY f.id")
+    List<Long> findAllIds();
+
+    @Modifying
+    @Transactional
+    @Query("""
+            UPDATE FileEntity f
+            SET f.sha256sum = :sha256sum,
+                f.filesize = :filesize,
+                f.originalDocumentId = :originalDocumentId,
+                f.metadataRaw = :metadataRaw
+            WHERE f.id = :id
+            """)
+    int updateDocumentMetadata(@Param("id") long id, @Param("sha256sum") String sha256sum, @Param("filesize") long filesize,
+            @Param("originalDocumentId") String originalDocumentId, @Param("metadataRaw") String metadataRaw);
 
     @Query("""
             SELECT f

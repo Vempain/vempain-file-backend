@@ -13,7 +13,9 @@ public class FileTool {
 
     public static String computeSha256(File file) {
         try {
-            return DigestUtils.sha256Hex(Files.readAllBytes(file.toPath()));
+            try (var input = Files.newInputStream(file.toPath())) {
+                return DigestUtils.sha256Hex(input);
+            }
         } catch (IOException e) {
             log.warn("Failed to generate sha256sum for file {}", file, e);
             return null;

@@ -22,6 +22,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import fi.poltsi.vempain.auth.service.UserDetailsImpl;
 import fi.poltsi.vempain.common.api.FileTypeEnum;
@@ -43,8 +44,11 @@ import fi.poltsi.vempain.file.repository.ExportFileRepository;
 import fi.poltsi.vempain.file.repository.FileTagRepository;
 import fi.poltsi.vempain.file.repository.MetadataRepository;
 import fi.poltsi.vempain.file.repository.files.FileRepository;
+import fi.poltsi.vempain.file.tools.FileTool;
 import fi.poltsi.vempain.file.tools.SampleFiles;
 
+import static fi.poltsi.vempain.common.metadata.MetadataJson.extractOriginalDocumentId;
+import static fi.poltsi.vempain.common.metadata.MetadataJson.metadataToJsonObject;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -74,6 +78,8 @@ class DirectoryProcessorServiceFileTypesITC {
     @Autowired
     private MetadataRepository metadataRepository;
     @Autowired
+    private OriginalDocumentIdService originalDocumentIdService;
+    @Autowired
     private FileTagRepository fileTagRepository;
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -98,6 +104,9 @@ class DirectoryProcessorServiceFileTypesITC {
 
     @AfterEach
     void cleanUp() throws IOException {
+        ReflectionTestUtils.setField(fileScannerService, "exportRootDirectory", "/tmp");
+        ReflectionTestUtils.setField(directoryProcessorService, "exportRootDirectory", "/tmp");
+        ReflectionTestUtils.setField(originalDocumentIdService, "exportRootDirectory", "/tmp");
         SecurityContextHolder.clearContext();
         for (var directory : directories) {
             jdbcTemplate.update("DELETE FROM export_files WHERE file_path = ?", "/" + directory.getFileName());
@@ -141,6 +150,7 @@ class DirectoryProcessorServiceFileTypesITC {
         SampleFiles.pdf(scanDir.resolve("doc.pdf"));
         SampleFiles.ico(scanDir.resolve("icon.ico"));
         Files.writeString(scanDir.resolve("data.json"), "{\"a\":1}");
+        Files.writeString(scanDir.resolve("readme.txt"), "plain text without writable metadata");
         Files.writeString(scanDir.resolve("script.sh"), "#!/bin/sh\necho hi\n");
         var raw = new byte[256];
         for (int i = 0; i < raw.length; i++) {
@@ -155,8 +165,8 @@ class DirectoryProcessorServiceFileTypesITC {
 
         assertThat(response.getErrorMessage()).isEmpty();
         assertThat(response.getFailedFiles()).isEmpty();
-        assertThat(response.getScannedFilesCount()).isEqualTo(10L);
-        assertThat(response.getNewFilesCount()).isEqualTo(10L);
+        assertThat(response.getScannedFilesCount()).isEqualTo(11L);
+        assertThat(response.getNewFilesCount()).isEqualTo(11L);
         assertThat(response.isSuccess()).isTrue();
 
         var photo = (ImageFileEntity) stored("photo.jpg", FileTypeEnum.IMAGE);
@@ -208,8 +218,11 @@ class DirectoryProcessorServiceFileTypesITC {
         var binary = (BinaryFileEntity) stored("raw.bin", FileTypeEnum.BINARY);
         assertThat(binary.getSoftwareName()).isNull();
         assertThat(binary.getSoftwareMajorVersion()).isNull();
+        assertThat(stored("data.json", FileTypeEnum.DATA).getOriginalDocumentId()).isNull();
+        assertThat(stored("readme.txt", FileTypeEnum.DOCUMENT).getOriginalDocumentId()).isNull();
 
         var clip = (VideoFileEntity) stored("clip.mp4", FileTypeEnum.VIDEO);
+        assertThat(clip.getOriginalDocumentId()).startsWith("xmp.did:");
         assertThat(clip.getWidth()).isEqualTo(64);
         assertThat(clip.getHeight()).isEqualTo(48);
         assertThat(clip.getFrameRate()).isEqualTo(12.0);
@@ -235,7 +248,7 @@ class DirectoryProcessorServiceFileTypesITC {
     }
 
     @Test
-    void rescanReplacesAChangedFileAndSkipsAnUnchangedOne() throws Exception {
+    void rescanRefreshesAChangedFileInPlaceAndSkipsAnUnchangedOne() throws Exception {
         var image = SampleFiles.jpeg(scanDir.resolve("changing.jpg"));
         SampleFiles.exiftool(image, "-XMP-dc:Description=first");
         var request = new ScanRequest("/" + scanDirName, null);
@@ -256,7 +269,8 @@ class DirectoryProcessorServiceFileTypesITC {
             .getScanOriginalResponse();
         assertThat(changed.getNewFilesCount()).isEqualTo(1L);
         var secondEntity = stored("changing.jpg", FileTypeEnum.IMAGE);
-        assertThat(secondEntity.getId()).isNotEqualTo(firstEntity.getId());
+        assertThat(secondEntity.getId()).isEqualTo(firstEntity.getId());
+        assertThat(secondEntity.getAclId()).isEqualTo(firstEntity.getAclId());
         assertThat(secondEntity.getDescription()).isEqualTo("second");
         assertThat(secondEntity.getSha256sum()).isNotEqualTo(firstEntity.getSha256sum());
     }
@@ -303,7 +317,7 @@ class DirectoryProcessorServiceFileTypesITC {
         assertThat(changed.getSuccessfulFiles()).hasSize(1);
         var replaced = exportFileRepository.findByFileId(originalEntity.getId())
             .orElseThrow();
-        assertThat(replaced.getId()).isNotEqualTo(export.getId());
+        assertThat(replaced.getId()).isEqualTo(export.getId());
         assertThat(replaced.getSha256sum()).isNotEqualTo(export.getSha256sum());
     }
 
@@ -335,6 +349,59 @@ class DirectoryProcessorServiceFileTypesITC {
         assertThat(jdbcTemplate.queryForList("SELECT t.tag_name FROM file_tags ft JOIN tags t ON t.id = ft.tag_id WHERE ft.file_id = ?", String.class,
                 refreshed.getId()))
             .containsExactly("itc-" + suffix + "-new");
+    }
+
+    @Test
+    void generatesAndRepairsOriginalAndExportDocumentIdsWithMatchingHashes() throws Exception {
+        var original = SampleFiles.jpeg(scanDir.resolve("document.jpg"));
+        fileScannerService.scanDirectories(new ScanRequest("/" + scanDirName, null));
+        var originalEntity = stored("document.jpg", FileTypeEnum.IMAGE);
+        var documentId = originalEntity.getOriginalDocumentId();
+        assertThat(documentId).startsWith("xmp.did:");
+        assertThat(extractOriginalDocumentId(metadataToJsonObject(fi.poltsi.vempain.file.tools.TestExifTool.service()
+            .readMetadataJson(original)))).isEqualTo(documentId);
+
+        SampleFiles.exiftool(original, "-XMP-xmpMM:OriginalDocumentID=");
+        originalDocumentIdService.verifyRegisteredFile(originalEntity.getId());
+        var repairedOriginal = stored("document.jpg", FileTypeEnum.IMAGE);
+        assertThat(repairedOriginal.getOriginalDocumentId()).isEqualTo(documentId);
+        assertThat(repairedOriginal.getSha256sum()).isEqualTo(FileTool.computeSha256(original));
+        assertThat(metadataRepository.findByFile(repairedOriginal)).anySatisfy(row -> {
+            assertThat(row.getMetadataGroup()).isEqualTo("XMP-xmpMM");
+            assertThat(row.getMetadataKey()).isEqualTo("OriginalDocumentID");
+            assertThat(row.getMetadataValue()).isEqualTo(documentId);
+        });
+
+        var sameRootResponse = fileScannerService.scanDirectories(new ScanRequest(null, "/" + scanDirName))
+            .getScanExportResponse();
+        assertThat(sameRootResponse.getSuccessfulFiles()).isEmpty();
+        assertThat(exportFileRepository.findByFileId(originalEntity.getId())).isEmpty();
+
+        var exportRoot = Files.createDirectories(Path.of("build", "id-exports-" + suffix));
+        var exportDirectory = Files.createDirectories(exportRoot.resolve(scanDirName));
+        directories.add(exportDirectory);
+        directories.add(exportRoot);
+        var export = SampleFiles.jpeg(exportDirectory.resolve("document.jpeg"));
+        ReflectionTestUtils.setField(fileScannerService, "exportRootDirectory", exportRoot.toString());
+        ReflectionTestUtils.setField(directoryProcessorService, "exportRootDirectory", exportRoot.toString());
+        ReflectionTestUtils.setField(originalDocumentIdService, "exportRootDirectory", exportRoot.toString());
+
+        var exportResponse = fileScannerService.scanDirectories(new ScanRequest(null, "/" + scanDirName))
+            .getScanExportResponse();
+        assertThat(exportResponse.getErrorMessage()).isEmpty();
+        assertThat(exportResponse.getSuccessfulFiles()).hasSize(1);
+        assertThat(extractOriginalDocumentId(metadataToJsonObject(fi.poltsi.vempain.file.tools.TestExifTool.service()
+            .readMetadataJson(export)))).isEqualTo(documentId);
+
+        var exportedEntity = exportFileRepository.findByFileId(originalEntity.getId())
+            .orElseThrow();
+        assertThat(exportedEntity.getOriginalDocumentId()).isEqualTo(documentId);
+        assertThat(exportedEntity.getSha256sum()).isEqualTo(FileTool.computeSha256(export));
+        var stableHash = exportedEntity.getSha256sum();
+        originalDocumentIdService.verifyRegisteredFile(originalEntity.getId());
+        assertThat(exportFileRepository.findByFileId(originalEntity.getId())
+            .orElseThrow()
+            .getSha256sum()).isEqualTo(stableHash);
     }
 
     private FileEntity stored(String filename, FileTypeEnum type) {

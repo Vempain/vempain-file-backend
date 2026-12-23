@@ -175,6 +175,9 @@ vempain:
   refresh-updated-files:
     enabled: true
     cron: "0 0 * * * *"
+  original-document-id:
+    enabled: true
+    cron: "0 15 * * * *"
   acl-repair:
     enabled: true
     cron: "0 30 3 * * *"

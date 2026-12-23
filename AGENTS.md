@@ -186,6 +186,8 @@ For complex native-SQL search (e.g. across joined tables), follow `FileGroupRepo
 - Schema managed by Flyway; migrations under `service/src/main/resources/db/migration/`
 - `FileGroupRepositoryImpl` uses raw native SQL — keep column names in sync with Flyway scripts
 - Background refresh of modified source files runs via `UpdatedFileRefreshSchedule` (`vempain.refresh-updated-files.*`)
+- `OriginalDocumentIdSchedule` (`vempain.original-document-id.*`) verifies registered originals and exports, writes `XMP-xmpMM:OriginalDocumentID` when
+  missing, and recomputes hashes and sizes on every pass; unsupported formats are logged and retried on the next run.
 - `PathCompletionService` (`POST /api/path-completion`, the directory pickers of the import view) always returns its completions in
   alphabetical order using a locale-aware `Collator` (`vempain.path-completion.collation-locale`, default `fi`: å, ä and ö sort after
   z and case only breaks ties); never return the raw filesystem order, it follows modification times and makes the lists jump.

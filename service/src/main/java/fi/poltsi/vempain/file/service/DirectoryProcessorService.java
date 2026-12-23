@@ -128,12 +128,13 @@ public class DirectoryProcessorService {
     private final FileProcessingQueueService fileProcessingQueueService;
     private final GpsLocationRepository gpsLocationRepository;
     private final ExifToolService exifToolService;
+    private final OriginalDocumentIdService originalDocumentIdService;
 
     @Autowired
     public DirectoryProcessorService(FileGroupRepository fileGroupRepository, FileRepository fileRepository, TagRepository tagRepository,
             MetadataRepository metadataRepository, FileTagRepository fileTagRepository, ExportFileRepository exportFileRepository, AclService aclService,
             ExportedFilesService exportedFilesService, FileProcessingQueueService fileProcessingQueueService, GpsLocationRepository gpsLocationRepository,
-            ExifToolService exifToolService) {
+            ExifToolService exifToolService, OriginalDocumentIdService originalDocumentIdService) {
         this.fileGroupRepository = fileGroupRepository;
         this.fileRepository = fileRepository;
         this.tagRepository = tagRepository;
@@ -145,6 +146,18 @@ public class DirectoryProcessorService {
         this.fileProcessingQueueService = fileProcessingQueueService;
         this.gpsLocationRepository = gpsLocationRepository;
         this.exifToolService = exifToolService;
+        this.originalDocumentIdService = originalDocumentIdService;
+    }
+
+    /**
+     * Keeps the pre-document-ID construction path used by focused unit tests source-compatible.
+     */
+    public DirectoryProcessorService(FileGroupRepository fileGroupRepository, FileRepository fileRepository, TagRepository tagRepository,
+            MetadataRepository metadataRepository, FileTagRepository fileTagRepository, ExportFileRepository exportFileRepository, AclService aclService,
+            ExportedFilesService exportedFilesService, FileProcessingQueueService fileProcessingQueueService, GpsLocationRepository gpsLocationRepository,
+            ExifToolService exifToolService) {
+        this(fileGroupRepository, fileRepository, tagRepository, metadataRepository, fileTagRepository, exportFileRepository, aclService, exportedFilesService,
+                fileProcessingQueueService, gpsLocationRepository, exifToolService, null);
     }
 
     /**
@@ -154,7 +167,7 @@ public class DirectoryProcessorService {
             MetadataRepository metadataRepository, FileTagRepository fileTagRepository, ExportFileRepository exportFileRepository, AclService aclService,
             ExportedFilesService exportedFilesService, GpsLocationRepository gpsLocationRepository, ExifToolService exifToolService) {
         this(fileGroupRepository, fileRepository, tagRepository, metadataRepository, fileTagRepository, exportFileRepository, aclService, exportedFilesService,
-                null, gpsLocationRepository, exifToolService);
+                null, gpsLocationRepository, exifToolService, null);
     }
 
     @Value("${vempain.original-root-directory}")
@@ -249,8 +262,8 @@ public class DirectoryProcessorService {
         return resultList;
     }
 
-    private FileEntity createFileEntity(FileTypeEnum fileTypeEnum, File file, String mimetype, JSONObject jsonObject, String metadata,
-            String relativeFilePath) {
+    private FileEntity createFileEntity(FileTypeEnum fileTypeEnum, File file, String mimetype, JSONObject jsonObject, String metadata, String relativeFilePath,
+            String documentId) {
         var userId = 0L;
 
         try {
@@ -271,7 +284,8 @@ public class DirectoryProcessorService {
         var originalDateTimeString = extractOriginalDateTime(jsonObject);
         var originalDateTime = dateTimeParser(originalDateTimeString);
         var originalSecondFraction = extractOriginalSecondFraction(jsonObject);
-        var originalDocumentId = extractOriginalDocumentId(jsonObject);
+        var metadataDocumentId = extractOriginalDocumentId(jsonObject);
+        var originalDocumentId = isBlank(documentId) ? metadataDocumentId : documentId;
         var rightsHolder = extractRightsHolder(jsonObject);
         var rightsTerms = extractRightsTerms(jsonObject);
         var rightsUrl = extractRightsUrl(jsonObject);
@@ -409,6 +423,23 @@ public class DirectoryProcessorService {
         return entity;
     }
 
+    private OriginalDocumentIdService.DocumentIdMetadata ensureDocumentId(File file, String knownDocumentId) throws IOException {
+        if (originalDocumentIdService != null) {
+            return originalDocumentIdService.ensureDocumentId(file, knownDocumentId);
+        }
+
+        var metadata = exifToolService.readMetadataJson(file);
+        var metadataObject = metadata == null
+                             || metadata.isBlank() ? null : metadataToJsonObject(metadata);
+        var documentId = metadataObject == null ? null : extractOriginalDocumentId(metadataObject);
+        return new OriginalDocumentIdService.DocumentIdMetadata(isBlank(documentId) ? knownDocumentId : documentId, metadata, false, !isBlank(documentId));
+    }
+
+    private boolean isBlank(String value) {
+        return value == null
+               || value.isBlank();
+    }
+
     // Helper to safely link a persisted file to its group
     private void linkFileToGroup(FileEntity entity, FileGroupEntity group) {
         if (group.getFiles() == null) {
@@ -430,39 +461,21 @@ public class DirectoryProcessorService {
     protected Boolean processOriginalFile(File file, FileGroupEntity fileGroup) throws IOException {
         log.debug("Processing file: {}", file.getAbsolutePath());
 
-        var sha256sum = computeSha256(file);
         var relativeFilePath = computeRelativeFilePath(originalRootDirectory, file);
 
         // Check first if it already exists in the database
         log.debug("Checking if file already exists in the database: {} in path {}", file.getName(), relativeFilePath);
         var optionalExistingFile = fileRepository.findByFilePathAndFilename(relativeFilePath, file.getName());
-
-        if (optionalExistingFile.isPresent()) {
-            log.warn("File already exists in the database: {} in path {}, skipping", file.getName(), relativeFilePath);
-            var existingFile = optionalExistingFile.get();
-            // Next check if the sha256sum matches
-            if (existingFile.getSha256sum()
-                .equals(sha256sum)) {
-                log.debug("File has already been scanned to the database: {}", file.getName());
-                return null;
-            } else {
-                log.debug("Original file with same path and name but different content already exists in the database, removing it: {} / {}", relativeFilePath,
-                        file.getName());
-                // Remove the existing file so that it can be reprocessed
-                fileRepository.delete(existingFile);
-            }
-        }
-
-        // Get all metadata entries using exiftool
-        log.debug("Extracting metadata for file: {}", file.getAbsolutePath());
-
-        String metadata = null;
-
+        var existingFile = optionalExistingFile.orElse(null);
+        var knownDocumentId = existingFile == null ? null : existingFile.getOriginalDocumentId();
+        OriginalDocumentIdService.DocumentIdMetadata documentMetadata;
         try {
-            metadata = exifToolService.readMetadataJson(file);
+            documentMetadata = ensureDocumentId(file, knownDocumentId);
         } catch (IOException e) {
             log.error("Failed to extract metadata for file: {}", file.getAbsolutePath(), e);
+            return Boolean.FALSE;
         }
+        var metadata = documentMetadata.metadata();
 
         if (metadata == null
             || metadata.isBlank()) {
@@ -470,12 +483,32 @@ public class DirectoryProcessorService {
             return Boolean.FALSE;
         }
 
-        // Convert the metadata string to a JSON object
         var jsonObject = metadataToJsonObject(metadata);
-
         if (jsonObject == null) {
             log.error("Failed to convert metadata from string to JSON object: {}", metadata);
             return Boolean.FALSE;
+        }
+
+        var sha256sum = computeSha256(file);
+        if (sha256sum == null) {
+            return Boolean.FALSE;
+        }
+
+        if (existingFile != null) {
+            log.warn("File already exists in the database: {} in path {}, skipping", file.getName(), relativeFilePath);
+            // Next check if the sha256sum matches
+            if (existingFile.getSha256sum()
+                .equals(sha256sum)) {
+                if (!Objects.equals(existingFile.getOriginalDocumentId(), documentMetadata.documentId())
+                    || documentMetadata.written()) {
+                    refreshExistingOriginalFile(existingFile, file);
+                }
+                log.debug("File has already been scanned to the database: {}", file.getName());
+                return null;
+            } else {
+                log.debug("Refreshing existing original file with changed content: {} / {}", relativeFilePath, file.getName());
+                return refreshExistingOriginalFile(existingFile, file);
+            }
         }
 
         var mimetype = Files.probeContentType(file.toPath());
@@ -514,7 +547,7 @@ public class DirectoryProcessorService {
             return Boolean.FALSE;
         }
 
-        var fileEntity = createFileEntity(fileTypeEnum, file, mimetype, jsonObject, metadata, relativeFilePath);
+        var fileEntity = createFileEntity(fileTypeEnum, file, mimetype, jsonObject, metadata, relativeFilePath, documentMetadata.documentId());
 
         if (fileEntity == null) {
             log.warn("Can not create file entity for file: {}", file.getName());
@@ -673,13 +706,14 @@ public class DirectoryProcessorService {
         }
         existingFile = Hibernate.unproxy(existingFile, FileEntity.class);
 
-        String metadata;
+        OriginalDocumentIdService.DocumentIdMetadata documentMetadata;
         try {
-            metadata = exifToolService.readMetadataJson(file);
+            documentMetadata = ensureDocumentId(file, existingFile.getOriginalDocumentId());
         } catch (IOException e) {
             log.error("Failed to extract metadata for updated file: {}", file.getAbsolutePath(), e);
             return false;
         }
+        var metadata = documentMetadata.metadata();
 
         if (metadata == null
             || metadata.isBlank()) {
@@ -715,18 +749,21 @@ public class DirectoryProcessorService {
         var gpsData = extractGpsData(jsonObject);
         var resolvedGps = resolveGpsLocation(gpsData, file.getName());
         var sha256sum = computeSha256(file);
+        if (sha256sum == null) {
+            return false;
+        }
         var relativePath = computeRelativeFilePath(originalRootDirectory, file);
 
         existingFile.setFilename(file.getName());
         existingFile.setFilePath(relativePath);
-        existingFile.setFilesize(file.length());
+        existingFile.setFilesize(Files.size(file.toPath()));
         existingFile.setSha256sum(sha256sum);
         existingFile.setMimetype(mimetype);
         existingFile.setMetadataRaw(metadata);
         existingFile.setDescription(extractDescription(jsonObject));
         existingFile.setOriginalDatetime(dateTimeParser(extractOriginalDateTime(jsonObject)));
         existingFile.setOriginalSecondFraction(extractOriginalSecondFraction(jsonObject));
-        existingFile.setOriginalDocumentId(extractOriginalDocumentId(jsonObject));
+        existingFile.setOriginalDocumentId(isBlank(documentMetadata.documentId()) ? extractOriginalDocumentId(jsonObject) : documentMetadata.documentId());
         existingFile.setRightsHolder(extractRightsHolder(jsonObject));
         existingFile.setRightsTerms(extractRightsTerms(jsonObject));
         existingFile.setRightsUrl(extractRightsUrl(jsonObject));
@@ -751,6 +788,13 @@ public class DirectoryProcessorService {
 
         saveTags(jsonObject, existingFile);
         processMetadata(jsonObject, existingFile);
+        if (originalDocumentIdService != null) {
+            try {
+                originalDocumentIdService.verifyRegisteredFile(existingFile.getId());
+            } catch (IOException e) {
+                log.warn("Failed to verify export metadata for refreshed file {}", existingFile.getId(), e);
+            }
+        }
         return true;
     }
 
@@ -933,34 +977,16 @@ public class DirectoryProcessorService {
             var failed = false;
             // Every outcome of the file (known, orphaned, imported, failed) is one step of the scan
             try {
-                var sha256sum = computeSha256(file);
-
                 // Check first if the file already exists in the database
                 var optionalExportFile = exportFileRepository.findByFilePathAndFilename(relativeFilePath, file.getName());
-                var existedBefore = optionalExportFile.isPresent();
-
-                if (optionalExportFile.isPresent()) {
-                    var exportFile = optionalExportFile.get();
-                    log.debug("Exported file already exists in the database: {} in path {}, skipping", file.getName(), relativeFilePath);
-
-                    // If the sha256sum matches, we skip it
-                    if (sha256sum != null
-                        && sha256sum.equals(exportFile.getSha256sum())) {
-                        continue;
-                    }
-
-                    // If the sha256sum does not match, we remove the existing entry so that it can be reprocessed
-                    log.debug("Export file with same path and name but different content already exists in the database, removing it: {} / {}",
-                            relativeFilePath, file.getName());
-                    exportFileRepository.delete(exportFile);
+                var sha256sum = computeSha256(file);
+                if (sha256sum == null) {
+                    failed = true;
+                    continue;
                 }
-
-                JSONObject metadataObject;
-
+                String metadataJson;
                 try {
-                    var metadataJson = exifToolService.readMetadataJson(file);
-                    metadataObject = metadataJson == null
-                                     || metadataJson.isBlank() ? null : metadataToJsonObject(metadataJson);
+                    metadataJson = exifToolService.readMetadataJson(file);
                 } catch (IOException e) {
                     errorMessage.append("Failed to extract metadata from exported file: ")
                         .append(file.getAbsolutePath())
@@ -972,24 +998,160 @@ public class DirectoryProcessorService {
                     throw new RuntimeException(e);
                 }
 
-                var originalDocumentId = extractOriginalDocumentId(metadataObject);
+                var metadataObject = metadataJson == null
+                                     || metadataJson.isBlank() ? null : metadataToJsonObject(metadataJson);
+                if (metadataObject == null) {
+                    if (optionalExportFile.isPresent()
+                        && sha256sum.equals(optionalExportFile.get()
+                            .getSha256sum())) {
+                        continue;
+                    }
+                    log.warn("Metadata could not be parsed for exported file: {}", file.getAbsolutePath());
+                    failed = true;
+                    continue;
+                }
 
-                if (exportedFilesService.existsByOriginalDocumentId(originalDocumentId)
-                    || exportedFilesService.existsByPathAndFilename(file.getPath(), file.getName())) {
+                var originalDocumentId = extractOriginalDocumentId(metadataObject);
+                var exportMetadataWriteAttempted = false;
+                var originalFileEntity = isBlank(originalDocumentId) ? null : fileRepository.findByOriginalDocumentId(originalDocumentId);
+                if (originalFileEntity == null
+                    && isBlank(originalDocumentId)
+                    && optionalExportFile.isPresent()) {
+                    originalFileEntity = optionalExportFile.get()
+                        .getFile();
+                }
+                if (originalFileEntity == null
+                    && isBlank(originalDocumentId)) {
+                    originalFileEntity = findOriginalByPathAndStem(relativeFilePath, file.getName());
+                }
+
+                if (originalFileEntity == null
+                    && optionalExportFile.isEmpty()
+                    && !isBlank(originalDocumentId)
+                    && exportedFilesService.existsByOriginalDocumentId(originalDocumentId)) {
+                    log.debug("Export already exists for original document ID {}", originalDocumentId);
+                    resultList.set(1, resultList.get(1) + 1);
+                    continue;
+                }
+
+                if (originalFileEntity == null) {
+                    if (optionalExportFile.isPresent()
+                        && sha256sum.equals(optionalExportFile.get()
+                            .getSha256sum())) {
+                        continue;
+                    }
+                    if (exportedFilesService.existsByPathAndFilename(relativeFilePath, file.getName())) {
+                        if (optionalExportFile.isPresent()) {
+                            exportFileRepository.delete(optionalExportFile.get());
+                        }
+                        continue;
+                    }
+                    log.warn("No original file found for exported file: {}", file.getName());
+                    orphanedFiles.add(file.getName());
+                    continue;
+                }
+
+                if (isSameAsRegisteredOriginal(file, originalFileEntity)) {
+                    log.debug("Skipping original file encountered under the export root: {}", file.getAbsolutePath());
+                    continue;
+                }
+
+                if (optionalExportFile.isEmpty()) {
+                    optionalExportFile = exportFileRepository.findByFileId(originalFileEntity.getId());
+                }
+                var existedBefore = optionalExportFile.isPresent();
+
+                if (originalDocumentIdService != null) {
+                    try {
+                        originalDocumentIdService.ensureOriginalFileDocumentId(originalFileEntity);
+                        originalFileEntity = fileRepository.findById(originalFileEntity.getId())
+                            .orElse(originalFileEntity);
+                    } catch (IOException e) {
+                        log.error("Failed to ensure the original document ID for exported file {}", file.getAbsolutePath(), e);
+                        failed = true;
+                        continue;
+                    }
+                }
+
+                var expectedDocumentId = originalFileEntity.getOriginalDocumentId();
+                if (isBlank(originalDocumentId)
+                    && !isBlank(expectedDocumentId)) {
+                    OriginalDocumentIdService.DocumentIdMetadata exportMetadata;
+                    try {
+                        exportMetadata = ensureDocumentId(file, expectedDocumentId);
+                    } catch (IOException e) {
+                        log.error("Failed to write the original document ID to exported file {}", file.getAbsolutePath(), e);
+                        failed = true;
+                        continue;
+                    }
+                    metadataJson = exportMetadata.metadata();
+                    exportMetadataWriteAttempted = true;
+                    metadataObject = metadataJson == null
+                                     || metadataJson.isBlank() ? null : metadataToJsonObject(metadataJson);
+                    originalDocumentId = exportMetadata.documentId();
+                    if (metadataObject == null) {
+                        log.warn("Metadata could not be parsed after updating exported file: {}", file.getAbsolutePath());
+                        failed = true;
+                        continue;
+                    }
+                }
+
+                if (isBlank(originalDocumentId)) {
+                    originalDocumentId = expectedDocumentId;
+                }
+
+                if (exportMetadataWriteAttempted) {
+                    sha256sum = computeSha256(file);
+                }
+                if (sha256sum == null) {
+                    failed = true;
+                    continue;
+                }
+
+                if (optionalExportFile.isPresent()) {
+                    var exportFile = optionalExportFile.get();
+                    if (sha256sum.equals(exportFile.getSha256sum())) {
+                        var locationChanged = !Objects.equals(exportFile.getFilePath(), relativeFilePath)
+                                              || !Objects.equals(exportFile.getFilename(), file.getName());
+                        var documentIdChanged = !Objects.equals(exportFile.getOriginalDocumentId(), originalDocumentId);
+                        if (locationChanged) {
+                            exportFile.setFile(originalFileEntity);
+                            exportFile.setFilename(file.getName());
+                            exportFile.setFilePath(relativeFilePath);
+                            exportFile.setOriginalDocumentId(originalDocumentId);
+                            exportFile.setMimetype(extractMimetype(metadataObject));
+                            exportFile.setFilesize(file.length());
+                            exportFile.setSha256sum(sha256sum);
+                            var storedExportFile = exportedFilesService.save(exportFile);
+                            successfulFileResponses.add(storedExportFile.toResponse());
+                            resultList.set(1, resultList.get(1) + 1);
+                        } else if (documentIdChanged) {
+                            exportFileRepository.updateDocumentMetadata(exportFile.getId(), sha256sum, file.length(), originalDocumentId);
+                        }
+                        continue;
+                    }
+                    log.debug("Export file with same path and name but different content already exists in the database, removing it: {} / {}",
+                            relativeFilePath, file.getName());
+                    var mimetype = extractMimetype(metadataObject);
+                    exportFile.setFile(originalFileEntity);
+                    exportFile.setFilename(file.getName());
+                    exportFile.setFilePath(relativeFilePath);
+                    exportFile.setOriginalDocumentId(originalDocumentId);
+                    exportFile.setMimetype(mimetype);
+                    exportFile.setFilesize(file.length());
+                    exportFile.setSha256sum(sha256sum);
+                    var storedExportFile = exportedFilesService.save(exportFile);
+                    resultList.set(1, resultList.get(1) + 1);
+                    successfulFileResponses.add(storedExportFile.toResponse());
+                    continue;
+                }
+
+                if (exportedFilesService.existsByPathAndFilename(relativeFilePath, file.getName())) {
                     log.debug("Found already registered exported file at {}: {}", originalDocumentId, file.getName());
                     continue;
                 }
 
                 resultList.set(1, resultList.get(1) + 1); // Increment newFilesCount
-
-                // Search for the original file using the document ID
-                var originalFileEntity = fileRepository.findByOriginalDocumentId(originalDocumentId);
-
-                if (originalFileEntity == null) {
-                    log.warn("No original file found for exported file: {}", file.getName());
-                    orphanedFiles.add(file.getName());
-                    continue; // Skip processing this file
-                }
 
                 // Finally save the exported file entity
                 // First get the sha256sum of the exported file
@@ -1039,6 +1201,43 @@ public class DirectoryProcessorService {
         return "/"
                 + relPath.toString()
                     .replace(File.separatorChar, '/');
+    }
+
+    private FileEntity findOriginalByPathAndStem(String relativeFilePath, String exportFilename) {
+        var exportStem = filenameStem(exportFilename);
+        var matches = fileRepository.findByFilePath(relativeFilePath)
+            .stream()
+            .filter(original -> filenameStem(original.getFilename()).equalsIgnoreCase(exportStem))
+            .toList();
+        if (matches.size() != 1) {
+            log.warn("Expected one original matching exported file {} in {}, found {}", exportFilename, relativeFilePath, matches.size());
+            return null;
+        }
+        return matches.getFirst();
+    }
+
+    private String filenameStem(String filename) {
+        var dot = filename.lastIndexOf('.');
+        return (dot > 0 ? filename.substring(0, dot) : filename).toLowerCase(Locale.ROOT);
+    }
+
+    private boolean isSameAsRegisteredOriginal(File exportedFile, FileEntity originalFile) {
+        if (originalRootDirectory == null
+            || originalFile == null
+            || originalFile.getFilename() == null) {
+            return false;
+        }
+        var originalPath = Path.of(originalRootDirectory)
+            .resolve(originalFile.getFilePath() == null ? ""
+                    : originalFile.getFilePath()
+                        .replaceFirst("^/", ""))
+            .resolve(originalFile.getFilename());
+        try {
+            return Files.isSameFile(exportedFile.toPath(), originalPath);
+        } catch (IOException e) {
+            log.debug("Could not compare original and export paths {} and {}", originalPath, exportedFile, e);
+            return false;
+        }
     }
 
     @Transactional
